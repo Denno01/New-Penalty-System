@@ -1,0 +1,44 @@
+{
+  "server": {
+    "listen": "127.0.0.1:12000",
+    "server_address": "127.0.0.1:11000",
+    "forward_address": "",
+    "forward_listen": "",
+    "realtime_interval_ms": 100
+  },
+  "data_dir": "nps-data",
+  "admins": [
+    "76561198000000000"
+  ],
+  "classes": [
+    { "name": "LMP2", "color": "#1E64FF", "cars": ["lmp2_oreca07"] },
+    { "name": "GT3",  "color": "#F5A623", "cars": ["ks_ferrari_488_gt3", "ks_porsche_911_gt3_r_2016", "bmw_m4_gt3"] }
+  ],
+  "track_limits": {
+    "enabled": true,
+    "sessions": ["race"],
+    "strikes": 3,
+    "penalty": { "type": "time", "seconds": 5 },
+    "use_server_cuts": true,
+    "max_strikes_per_lap": 0
+  },
+  "pit_lane": {
+    "enabled": true,
+    "sessions": ["race"],
+    "speed_limit_kmh": 80,
+    "tolerance_kmh": 1,
+    "speeding_grace_ms": 300,
+    "speeding_penalty": { "type": "drive_through" },
+    "stop_speed_kmh": 1,
+    "teleport_meters": 60
+  },
+  "penalties": {
+    "serve_within_laps": 3,
+    "unserved_action": "time",
+    "unserved_seconds": 30,
+    "convert_drive_through_seconds": 20,
+    "convert_stop_go_extra_seconds": 20,
+    "resume_window_minutes": 30
+  },
+  "tracks": {}
+}
