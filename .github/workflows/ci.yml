@@ -20,6 +20,11 @@ jobs:
       - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Test the CSP script (Lua VM with a mocked CSP API)
+        working-directory: client/test
+        run: |
+          go get github.com/yuin/gopher-lua@v1.1.1
+          go run . prelude.lua ../nps_online.lua scenario.lua
 
   build:
     needs: test

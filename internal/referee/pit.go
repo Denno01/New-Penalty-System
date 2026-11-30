@@ -113,6 +113,7 @@ func (e *Engine) setPit(c *car, in, driven bool, now time.Time) []any {
 	var out []any
 	if in {
 		c.inPit = true
+		e.touch(c.guid)
 		pass := &pitPass{start: now, valid: driven && !recentTeleport}
 		for _, p := range e.pendingFor(c.guid) {
 			pass.eligible = append(pass.eligible, p.ID)
@@ -123,14 +124,15 @@ func (e *Engine) setPit(c *car, in, driven bool, now time.Time) []any {
 		}
 		if pass.valid && len(pass.eligible) > 0 {
 			if p := e.penaltyByID(pass.eligible[0]); p.Type == store.TypeStopGo {
-				out = append(out, ChatTo{c.id, fmt.Sprintf("Stop-and-go: stop in your box for %ds. No work allowed.", p.Seconds)})
+				out = append(out, msgTo(c.id, "info", fmt.Sprintf("Stop-and-go: stop in your box for %ds. No work allowed.", p.Seconds)))
 			} else {
-				out = append(out, ChatTo{c.id, "Drive-through: do NOT stop in the pit lane."})
+				out = append(out, msgTo(c.id, "info", "Drive-through: do NOT stop in the pit lane."))
 			}
 		}
 		return out
 	}
 	c.inPit = false
+	e.touchPit(c.guid)
 	if e.pitDebug[c.id] {
 		out = append(out, ChatTo{c.id, "PIT OUT"})
 	}
@@ -198,19 +200,21 @@ func (e *Engine) finishPass(c *car, pass *pitPass, now time.Time) []any {
 		switch p.Type {
 		case store.TypeDriveThrough:
 			if pass.maxStop >= driveThroughMaxStop {
-				return []any{ChatTo{c.id, fmt.Sprintf("Drive-through NOT served: you stopped for %.1fs.", pass.maxStop.Seconds())}}
+				return []any{msgTo(c.id, "warn", fmt.Sprintf("Drive-through NOT served: you stopped for %.1fs.", pass.maxStop.Seconds()))}
 			}
 		case store.TypeStopGo:
 			need := time.Duration(p.Seconds) * time.Second
 			if pass.maxStop < need {
-				return []any{ChatTo{c.id, fmt.Sprintf("Stop-and-go NOT served: stopped %.1fs of %ds.", pass.maxStop.Seconds(), p.Seconds)}}
+				return []any{msgTo(c.id, "warn", fmt.Sprintf("Stop-and-go NOT served: stopped %.1fs of %ds.", pass.maxStop.Seconds(), p.Seconds))}
 			}
 		}
 		p.Status = store.StatusServed
 		p.ResolvedAt = now
 		e.dirty = true
 		e.log.Info("penalty served", "id", p.ID, "driver", p.Driver)
-		return []any{Broadcast{fmt.Sprintf("RC | %s served the %s.", p.Driver, typeName(p))}}
+		e.touch(p.GUID)
+		e.touchPen(p.ID)
+		return []any{e.rc("served", p, "SERVED: "+typeName(p), "")}
 	}
 	return nil
 }
@@ -221,6 +225,7 @@ func (e *Engine) finishPass(c *car, pass *pitPass, now time.Time) []any {
 //   hello <version>  once when it starts
 //   pit 1 | pit 0    when the game says the car entered / left the pit lane
 //   st 1  | st 0     heartbeat every 30 s with the current pit status
+//   do <command>     steward panel button, e.g. "do pen 3 dt Unsafe rejoin"
 
 const clientPrefix = "@nps "
 
@@ -244,7 +249,11 @@ func (e *Engine) onClientMessage(v acudp.Chat, now time.Time) []any {
 	switch cmd {
 	case "hello":
 		e.log.Info("NPS script connected", "driver", c.name, "version", arg)
-		return nil
+		return e.helloDump(c)
+	case "do":
+		// A button in the steward panel: run it as a chat command, with the
+		// same admin check as typing it.
+		return e.onChat(acudp.Chat{CarID: v.CarID, Message: "!nps " + strings.Join(f[3:], " ")}, now)
 	case "pit", "st":
 		if !e.cfg.PitLane.Enabled || e.cfg.PitLane.Source != "game" {
 			return nil

@@ -158,7 +158,7 @@ func TestTrackLimitsStrikesAndReset(t *testing.T) {
 		t.Fatalf("black & white warning missing:\n%s", out)
 	}
 	out = texts(h.lapDone(mario, 1))
-	if !strings.Contains(out, "5s time penalty") || !strings.Contains(out, "[all] RC | #1 Mario Rossi [GT3]") {
+	if !strings.Contains(out, "[all] #nps rc|pen|1|Mario Rossi|GT3|5s time penalty|Track limits (3 strikes)") || !strings.Contains(out, "#nps tag|1|+5s") {
 		t.Fatalf("penalty broadcast missing:\n%s", out)
 	}
 	if d := h.e.State().Drivers["guid-mario"]; d.Strikes != 0 {
@@ -192,7 +192,7 @@ func TestPitSpeedingGivesDriveThroughWhichCanBeServed(t *testing.T) {
 	h.lapDone(mario, 0)
 
 	out := texts(h.pitPass(mario, 95, 0))
-	if !strings.Contains(out, "drive-through | Pit lane speeding (95 km/h") {
+	if !strings.Contains(out, "drive-through|Pit lane speeding (95 km/h") {
 		t.Fatalf("speeding penalty missing:\n%s", out)
 	}
 	ps := h.penalties("guid-mario")
@@ -205,7 +205,7 @@ func TestPitSpeedingGivesDriveThroughWhichCanBeServed(t *testing.T) {
 	}
 	h.lapDone(mario, 0)
 	out = texts(h.pitPass(mario, 79, 0))
-	if !strings.Contains(out, "Mario Rossi served the drive-through") {
+	if !strings.Contains(out, "rc|served|1|Mario Rossi|GT3|SERVED: drive-through") {
 		t.Fatalf("drive-through not served:\n%s", out)
 	}
 	if ps[0].Status != store.StatusServed {
@@ -235,7 +235,7 @@ func TestDriveThroughWithStopIsNotServedAndBecomesUnserved(t *testing.T) {
 		t.Fatalf("should still be pending on the deadline lap, got %s", p.Status)
 	}
 	out = texts(h.lapDone(mario, 0))
-	if !strings.Contains(out, "30s time penalty | drive-through not served (penalty #1)") {
+	if !strings.Contains(out, "rc|unserved|1|Mario Rossi|GT3|30s time penalty|drive-through not served (penalty #1)") {
 		t.Fatalf("unserved follow-up missing:\n%s", out)
 	}
 	ps := h.penalties("guid-mario")
@@ -252,7 +252,7 @@ func TestStopAndGo(t *testing.T) {
 		t.Fatalf("short stop accepted:\n%s", out)
 	}
 	out = texts(h.pitPass(mario, 60, 10*time.Second))
-	if !strings.Contains(out, "served the 10s stop-and-go") {
+	if !strings.Contains(out, "SERVED: 10s stop-and-go") {
 		t.Fatalf("stop-and-go not served:\n%s", out)
 	}
 }
@@ -443,7 +443,7 @@ func TestGamePitReportsServeDriveThrough(t *testing.T) {
 	h.client(mario, "hello 1")
 	h.ev(acudp.Chat{CarID: admin, Message: "!nps pen mario dt"})
 	out := texts(h.gamePass(mario, 78, 0, 12*time.Second))
-	if !strings.Contains(out, "served the drive-through") {
+	if !strings.Contains(out, "SERVED: drive-through") {
 		t.Fatalf("not served:\n%s", out)
 	}
 }
