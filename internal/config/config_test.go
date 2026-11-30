@@ -15,6 +15,15 @@ func TestExampleConfigIsValid(t *testing.T) {
 	if cl := cfg.ClassOf("BMW_M4_GT3"); cl == nil || cl.Name != "GT3" {
 		t.Fatalf("class lookup failed: %+v", cl)
 	}
+	if on, _ := cfg.PitSpeedLimit("ks_monza66", ""); on {
+		t.Fatal("historic track should have no speed limit")
+	}
+	if on, kmh := cfg.PitSpeedLimit("ks_vallelunga", "club"); !on || kmh != 60 {
+		t.Fatalf("vallelunga limit = %v %v", on, kmh)
+	}
+	if on, kmh := cfg.PitSpeedLimit("ks_spa", ""); !on || kmh != 80 {
+		t.Fatalf("default limit = %v %v", on, kmh)
+	}
 	if cfg.TracksFile != filepath.Join("nps-data", "tracks.json") {
 		t.Fatalf("default tracks file = %q", cfg.TracksFile)
 	}
@@ -48,7 +57,7 @@ func TestTracksFileIsMerged(t *testing.T) {
 	tf := filepath.Join(dir, "tracks.json")
 	os.WriteFile(tf, []byte(`{"ks_monza": {"pit_lane": [[0,0],[1,0],[1,1]]}}`), 0o644)
 	cf := filepath.Join(dir, "c.json")
-	os.WriteFile(cf, []byte(`{"tracks_file": "`+filepath.ToSlash(tf)+`"}`), 0o644)
+	os.WriteFile(cf, []byte(`{"client": {"token": "t"}, "tracks_file": "`+filepath.ToSlash(tf)+`"}`), 0o644)
 	cfg, err := Load(cf)
 	if err != nil {
 		t.Fatal(err)

@@ -60,6 +60,8 @@ func testConfig() config.Config {
 	cfg.Admins = []string{"guid-admin"}
 	cfg.Classes = []config.Class{{Name: "GT3", Cars: []string{"gt3_car"}}}
 	cfg.Tracks = map[string]config.TrackData{"test_track": {PitLane: [][2]float64{{0, -5}, {200, -5}, {200, 5}, {0, 5}}}}
+	cfg.PitLane.Source = "zone"
+	cfg.Client.Token = "tok"
 	return cfg
 }
 
@@ -99,9 +101,9 @@ func (h *harness) lapDone(id byte, cuts byte) []any {
 func (h *harness) pitPass(id byte, pitKmh float64, stop time.Duration) []any {
 	var out []any
 	step := 100 * time.Millisecond
-	out = append(out, h.update(id, -40, 30, 150)...)
-	h.tick(step)
-	for x := -20.0; x <= 220; x += 2 {
+	// Start well before the pit entry, so a jump from wherever the car was
+	// is long forgotten (teleport window) when it reaches the pit lane.
+	for x := -120.0; x <= 220; x += 2 {
 		z := 30.0
 		speed := 150.0
 		if x >= 0 && x <= 200 {
@@ -398,5 +400,158 @@ func TestBufferPathWidths(t *testing.T) {
 	}
 	if !poly.Contains(10, 1.5) || !poly.Contains(10, -1.5) {
 		t.Fatal("centre strip missing")
+	}
+}
+
+// ---------- pit status reported by the game (NPS CSP script) ----------
+
+func gameConfig() config.Config {
+	cfg := testConfig()
+	cfg.PitLane.Source = "game"
+	cfg.Tracks = map[string]config.TrackData{"historic_track": {SpeedLimit: new(bool)}}
+	return cfg
+}
+
+func (h *harness) client(id byte, msg string) []any {
+	return h.ev(acudp.Chat{CarID: id, Message: "@nps tok " + msg})
+}
+
+// gamePass drives along the main straight while the game reports pit in/out.
+func (h *harness) gamePass(id byte, kmh float64, stop, length time.Duration) []any {
+	var out []any
+	step := 100 * time.Millisecond
+	x := 0.0
+	drive := func(d time.Duration, speed float64) {
+		for t := time.Duration(0); t < d; t += step {
+			x += speed / 3.6 * step.Seconds()
+			out = append(out, h.update(id, x, 0, speed)...)
+			h.tick(step)
+		}
+	}
+	drive(5*time.Second, 150)
+	out = append(out, h.client(id, "pit 1")...)
+	drive(length/2, kmh)
+	drive(stop, 0)
+	drive(length/2, kmh)
+	out = append(out, h.client(id, "pit 0")...)
+	drive(2*time.Second, 150)
+	return out
+}
+
+func TestGamePitReportsServeDriveThrough(t *testing.T) {
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	h.client(mario, "hello 1")
+	h.ev(acudp.Chat{CarID: admin, Message: "!nps pen mario dt"})
+	out := texts(h.gamePass(mario, 78, 0, 12*time.Second))
+	if !strings.Contains(out, "served the drive-through") {
+		t.Fatalf("not served:\n%s", out)
+	}
+}
+
+func TestGamePitSpeeding(t *testing.T) {
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	out := texts(h.gamePass(mario, 90, 0, 12*time.Second))
+	if !strings.Contains(out, "Pit lane speeding (90 km/h") {
+		t.Fatalf("speeding not detected:\n%s", out)
+	}
+}
+
+func TestFakePitReportsCannotServe(t *testing.T) {
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	h.ev(acudp.Chat{CarID: admin, Message: "!nps pen mario dt"})
+	// Wrong token: ignored completely.
+	h.ev(acudp.Chat{CarID: mario, Message: "@nps guess pit 1"})
+	h.ev(acudp.Chat{CarID: mario, Message: "@nps guess pit 0"})
+	// Right token, but "in the pits" at full racing speed.
+	h.gamePass(mario, 250, 0, 12*time.Second)
+	// Right token, but far too short.
+	h.gamePass(mario, 70, 0, 2*time.Second)
+	if p := h.penalties("guid-mario")[0]; p.Status != store.StatusPending {
+		t.Fatalf("fake pass served the penalty: %s", p.Status)
+	}
+}
+
+func TestHeartbeatResyncDoesNotServe(t *testing.T) {
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	h.ev(acudp.Chat{CarID: admin, Message: "!nps pen mario dt"})
+	h.update(mario, 0, 0, 60)
+	h.tick(10 * time.Second)
+	h.client(mario, "st 1") // NPS missed the pit entry
+	h.tick(10 * time.Second)
+	h.update(mario, 10, 0, 60)
+	h.client(mario, "pit 0")
+	if p := h.penalties("guid-mario")[0]; p.Status != store.StatusPending {
+		t.Fatal("a resynced pass must not serve a penalty")
+	}
+}
+
+func TestTeleportNearPitReportDoesNotServe(t *testing.T) {
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	h.ev(acudp.Chat{CarID: admin, Message: "!nps pen mario dt"})
+	h.update(mario, 5000, 0, 200)
+	h.tick(100 * time.Millisecond)
+	h.update(mario, 0, 0, 0) // back to pits
+	h.client(mario, "pit 1")
+	for i := 0; i < 100; i++ {
+		h.tick(100 * time.Millisecond)
+		h.update(mario, float64(i), 0, 60)
+	}
+	h.client(mario, "pit 0")
+	if p := h.penalties("guid-mario")[0]; p.Status != store.StatusPending {
+		t.Fatal("back-to-pits served a drive-through")
+	}
+}
+
+func TestNoSpeedLimitAtHistoricTrack(t *testing.T) {
+	h := &harness{t: t, st: &memStore{}, now: time.Now(), lap: map[byte]uint16{}}
+	h.e = New(gameConfig(), h.st, nil, nil)
+	h.ev(acudp.SessionInfo{New: true, Track: "historic_track", Name: "Race", Type: acudp.SessionRace, Laps: 20})
+	h.ev(acudp.Connection{DriverName: "Mario Rossi", DriverGUID: "guid-mario", CarID: mario})
+	out := texts(h.ev(acudp.ClientLoaded{CarID: mario}))
+	if !strings.Contains(out, "No pit lane speed limit") {
+		t.Fatalf("welcome should say there is no limit:\n%s", out)
+	}
+	h.gamePass(mario, 200, 0, 8*time.Second)
+	if n := len(h.penalties("guid-mario")); n != 0 {
+		t.Fatalf("speeding penalised at a track without a limit: %d", n)
+	}
+}
+
+func TestLimitCommand(t *testing.T) {
+	var saved map[string]config.TrackData
+	h := newHarness(t, gameConfig(), acudp.SessionRace, 30)
+	h.e.saveTracks = func(m map[string]config.TrackData) error { saved = m; return nil }
+	out := texts(h.ev(acudp.Chat{CarID: admin, Message: "!nps limit off"}))
+	if !strings.Contains(out, "No pit lane speed limit") || saved["test_track"].SpeedLimit == nil {
+		t.Fatalf("limit off failed:\n%s %+v", out, saved)
+	}
+	h.gamePass(mario, 150, 0, 8*time.Second)
+	if n := len(h.penalties("guid-mario")); n != 0 {
+		t.Fatal("speeding penalised with the limit off")
+	}
+	out = texts(h.ev(acudp.Chat{CarID: admin, Message: "!nps limit 60"}))
+	if !strings.Contains(out, "60 km/h") {
+		t.Fatalf("limit 60 failed:\n%s", out)
+	}
+	out = texts(h.gamePass(mario, 70, 0, 8*time.Second))
+	if !strings.Contains(out, "limit 60") {
+		t.Fatalf("new limit not applied:\n%s", out)
+	}
+}
+
+func TestMissingClientWarning(t *testing.T) {
+	cfg := gameConfig()
+	cfg.Client.KickIfMissing = true
+	h := newHarness(t, cfg, acudp.SessionRace, 30)
+	h.ev(acudp.ClientLoaded{CarID: mario})
+	h.ev(acudp.ClientLoaded{CarID: luca})
+	h.client(luca, "hello 1")
+	h.tick(61 * time.Second)
+	out := texts(h.update(mario, 0, 0, 100))
+	if !strings.Contains(out, "NPS script not detected") || !strings.Contains(out, "[kick 1]") {
+		t.Fatalf("missing script not handled:\n%s", out)
+	}
+	if out := texts(h.update(luca, 0, 0, 100)); out != "" {
+		t.Fatalf("driver with the script was warned:\n%s", out)
 	}
 }

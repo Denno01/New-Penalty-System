@@ -36,9 +36,18 @@ acServer  ──UDP events──▶  NPS (separate process)  ──▶ chained p
 * Only in the session types you choose (default: race only).
 
 **Pit lane**
+* Pit lane status comes **from the game itself**: a small CSP script on every
+  driver's PC reports when CSP says the car is in the pit lane (see
+  [CSP script setup](#csp-script-setup)). No per-track setup needed.
+* The server double-checks every report against the car's real position and
+  speed: teleports ("return to pits"), impossibly fast or short pit passes,
+  and messages with the wrong token can't serve a penalty.
 * Speed limit with a tolerance and a grace time (no penalty for a 0.1s spike).
+* **Per-track speed limit:** turn it off for historic events, or change the
+  value, in the config (`tracks`) or in-game with `!nps limit off`.
 * Speeding penalty is configurable (drive-through, time, warning…).
-* Pit lane is recorded in-game by an admin (see below) and saved per track.
+* Fallback: `"source": "zone"` uses a pit lane area recorded in-game instead
+  (see [Recording a pit lane](#recording-a-pit-lane-zone-mode-only)).
 
 **Drive-through and stop-and-go**
 * Served automatically in the pit lane:
@@ -71,12 +80,18 @@ Only drivers whose Steam GUID is listed under `admins` can use them.
 | `!nps pen <car> <penalty> [reason]` | Give a penalty. `<car>` is the car slot number or part of the driver's name. `<penalty>` is `warn`, `5s` (any number of seconds), `dt` or `sg10` (stop-and-go of 10s). |
 | `!nps revoke <id>` | Cancel penalty `#id`. |
 | `!nps list` | Show the last six decisions. |
-| `!nps pit start` | Start recording the pit lane (at the pit entry line). |
+| `!nps limit` | Show the pit speed limit for this track. |
+| `!nps limit off` / `on` / `60` | Turn the pit speed limit off or on for this track, or set it to 60 km/h. Saved for future events. |
+| `!nps pit test` | Toggle `PIT IN` / `PIT OUT` messages to yourself (handy to check pit detection). |
+| `!nps pit start` | Zone mode: start recording the pit lane (at the pit entry line). |
 | `!nps pit stop [left] [right]` | Finish recording at the pit exit line. Optional widths in metres on each side of the path you drove (default 6/6). |
 | `!nps pit cancel` | Throw away a recording. |
-| `!nps pit test` | Toggle `PIT IN` / `PIT OUT` messages to check the recorded pit lane. |
 
-### Recording a pit lane (once per track)
+### Recording a pit lane (zone mode only)
+
+Only needed with `"source": "zone"`, e.g. if a mod track's pit lane is not
+detected correctly by the game.
+
 
 1. Join the server with an admin GUID.
 2. Stop just before the pit entry line and type `!nps pit start`.
@@ -87,6 +102,48 @@ Only drivers whose Steam GUID is listed under `admins` can use them.
    straight to check that `PIT IN` / `PIT OUT` appear only where they should.
 
 The pit lane is saved to `nps-data/tracks.json` and used from then on.
+
+## CSP script setup
+
+The script lives in this repo: `client/nps_online.lua`. CSP downloads it from
+GitHub when a driver joins, so drivers install nothing.
+
+Add this to the server's **CSP extra options** (in Server Manager's CSP
+extra options field, or attached to the welcome message):
+
+```ini
+[SCRIPT_NPS]
+SCRIPT = 'https://raw.githubusercontent.com/Denno01/New-Penalty-System/main/client/nps_online.lua'
+REQUIRED = 1
+token = 'CHANGE-ME-to-a-random-word'   ; same as client.token in nps.json
+
+[CHAT]
+MESSAGES_FILTER = '@nps *'              ; hide NPS script messages from drivers
+```
+
+* `REQUIRED = 1` makes CSP refuse to join if the script can't load.
+* NPS warns any driver whose script doesn't report within 60 s
+  (`client.missing_after_seconds`), and can kick them (`client.kick_if_missing`).
+* Use a random token and keep it to the admins. It stops drivers typing fake
+  pit messages in chat; the server's position and speed checks are the second
+  line of defence.
+
+**Pit limiter.** By default AC forces the pit limiter on in the pit lane, so
+cars can't speed at all. That is fine, and NPS still checks. Two cases need
+CSP options:
+
+* **Historic events (no limit):** turn the forced limiter off and the NPS
+  limit off for that track:
+  ```ini
+  [PITS_SPEED_LIMITER]
+  DISABLE_FORCED = 1
+  ```
+  and in `nps.json`: `"tracks": { "your_track": { "speed_limit": false } }`
+  (or `!nps limit off` in-game).
+* **Drivers must use their own limiter (real racing style):** set
+  `DISABLE_FORCED = 1` and keep the NPS limit on. NPS gives the speeding
+  penalties. Don't also set CSP's own `SPEEDING_PENALTY`, or drivers get
+  penalised twice.
 
 ## Setup
 
@@ -120,7 +177,12 @@ format, e.g. `sprint.json`, `endurance-6h.json`.
 | `track_limits.penalty` | `{"type": "time", "seconds": 5}`, `{"type": "drive_through"}`, `{"type": "stop_go", "seconds": 10}` or `{"type": "warning"}`. |
 | `track_limits.sessions` | Any of `practice`, `qualify`, `race`. |
 | `track_limits.max_strikes_per_lap` | Cap on strikes from one lap (0 = no cap). |
+| `pit_lane.source` | `game` (CSP script, default) or `zone` (recorded area). |
 | `pit_lane.speed_limit_kmh` / `tolerance_kmh` / `speeding_grace_ms` | Speed limit rules. |
+| `pit_lane.min_pass_seconds` | A pit pass shorter than this can't serve a penalty. |
+| `client.token` | Shared secret with the CSP script. Required for `game`. |
+| `tracks.<track>.speed_limit` | `false` = no pit speed limit at this track (historic events). |
+| `tracks.<track>.speed_limit_kmh` | Different limit for this track. |
 | `pit_lane.speeding_penalty` | Penalty for speeding. |
 | `penalties.serve_within_laps` | Laps allowed to serve a drive-through / stop-and-go. |
 | `penalties.unserved_action` | `time`, `dsq` or `kick`. |
@@ -138,6 +200,7 @@ go build ./cmd/nps
 * `internal/runner` – sockets, crash safety, plugin chaining.
 * `internal/store` – state persistence and reports.
 * `internal/config` – config loading and validation.
+* `client/nps_online.lua` – CSP online script (pit status reports).
 
 ## Roadmap
 

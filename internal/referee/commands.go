@@ -15,7 +15,7 @@ import (
 )
 
 // Chat commands for admins/stewards. Everything starts with "!nps".
-const helpText = "!nps pen <car> <warn|5s|dt|sg10> [reason] | !nps revoke <id> | !nps list | !nps pit start|stop [left] [right]|cancel|test"
+const helpText = "!nps pen <car> <warn|5s|dt|sg10> [reason] | !nps revoke <id> | !nps list | !nps limit on|off|<kmh> | !nps pit start|stop [left] [right]|cancel|test"
 
 func (e *Engine) isAdmin(guid string) bool {
 	for _, a := range e.cfg.Admins {
@@ -97,6 +97,9 @@ func (e *Engine) onChat(v acudp.Chat, now time.Time) []any {
 
 	case "pit":
 		return e.pitCommand(c, args[1:], now)
+
+	case "limit":
+		return e.limitCommand(c, args[1:])
 	}
 	return reply(helpText)
 }
@@ -217,7 +220,9 @@ func (e *Engine) pitCommand(c *car, args []string, now time.Time) []any {
 		}
 		delete(e.recording, c.id)
 		key := config.TrackKey(e.st.Session.Track, e.st.Session.TrackConfig)
-		e.cfg.Tracks[key] = config.TrackData{PitLane: poly}
+		td := e.cfg.Tracks[key]
+		td.PitLane = poly
+		e.cfg.Tracks[key] = td
 		e.pit = geo.Polygon(poly)
 		if e.saveTracks != nil {
 			if err := e.saveTracks(e.cfg.Tracks); err != nil {
@@ -267,4 +272,43 @@ func BufferPath(pts [][2]float64, left, right float64) [][2]float64 {
 		poly = append(poly, rs[i])
 	}
 	return poly
+}
+
+// limitCommand turns the pit speed limit on/off for the current track, or
+// sets its value, and saves it for future events at this track.
+func (e *Engine) limitCommand(c *car, args []string) []any {
+	reply := func(f string, a ...any) []any { return []any{ChatTo{c.id, fmt.Sprintf(f, a...)}} }
+	key := config.TrackKey(e.st.Session.Track, e.st.Session.TrackConfig)
+	if len(args) == 0 {
+		if e.limitOn {
+			return reply("NPS: pit speed limit at %s is ON, %.0f km/h.", key, e.limitKmh)
+		}
+		return reply("NPS: pit speed limit at %s is OFF.", key)
+	}
+	td := e.cfg.Track(e.st.Session.Track, e.st.Session.TrackConfig)
+	switch a := strings.ToLower(args[0]); a {
+	case "off":
+		off := false
+		td.SpeedLimit = &off
+	case "on":
+		td.SpeedLimit = nil
+	default:
+		kmh, err := strconv.ParseFloat(a, 64)
+		if err != nil || kmh < 20 || kmh > 300 {
+			return reply("Usage: !nps limit on | off | <km/h>")
+		}
+		td.SpeedLimit, td.SpeedLimitKmh = nil, kmh
+	}
+	e.cfg.Tracks[key] = td
+	e.limitOn, e.limitKmh = e.cfg.PitSpeedLimit(e.st.Session.Track, e.st.Session.TrackConfig)
+	if e.saveTracks != nil {
+		if err := e.saveTracks(e.cfg.Tracks); err != nil {
+			e.log.Error("saving tracks failed", "err", err)
+		}
+	}
+	e.log.Info("pit speed limit changed", "track", key, "on", e.limitOn, "kmh", e.limitKmh, "by", c.name)
+	if e.limitOn {
+		return []any{Broadcast{fmt.Sprintf("RC | Pit lane speed limit: %.0f km/h.", e.limitKmh)}}
+	}
+	return []any{Broadcast{"RC | No pit lane speed limit at this track."}}
 }

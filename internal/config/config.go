@@ -22,6 +22,7 @@ type Config struct {
 	Classes     []Class              `json:"classes"`
 	TrackLimits TrackLimits          `json:"track_limits"`
 	PitLane     PitLane              `json:"pit_lane"`
+	Client      Client               `json:"client"`
 	Penalties   Penalties            `json:"penalties"`
 	Tracks      map[string]TrackData `json:"tracks"` // keyed by "track" or "track/config"
 	// TracksFile optionally points to a separate JSON file holding the Tracks
@@ -74,6 +75,13 @@ type TrackLimits struct {
 // PitLane configures pit lane rules and penalty serving.
 type PitLane struct {
 	Enabled bool `json:"enabled"`
+	// Source says how NPS knows a car is in the pit lane:
+	//   "game" - the NPS CSP script reports the game's own pit lane status
+	//   "zone" - a pit lane area recorded with !nps pit (or set in tracks)
+	Source string `json:"source"`
+	// MinPassSeconds: a pit lane pass shorter than this can't serve a
+	// penalty (protects against faked pit reports).
+	MinPassSeconds float64 `json:"min_pass_seconds"`
 	// Sessions lists the session types where speeding is penalised.
 	// Serving drive-throughs and stop-and-gos works in every session.
 	Sessions        []string    `json:"sessions"`
@@ -85,6 +93,18 @@ type PitLane struct {
 	// TeleportMeters: a position jump bigger than this between two updates is
 	// treated as a teleport (e.g. "return to pits"), not a real pit entry.
 	TeleportMeters float64 `json:"teleport_meters"`
+}
+
+// Client configures the NPS CSP online script that runs on every driver's PC.
+type Client struct {
+	// Token must match the "token" value in the [SCRIPT_NPS] section of the
+	// CSP extra options. Messages with a wrong token are ignored.
+	Token string `json:"token"`
+	// MissingAfterSeconds: warn a driver (and the log) if their NPS script
+	// has not said hello this long after they loaded in. 0 = never.
+	MissingAfterSeconds int `json:"missing_after_seconds"`
+	// KickIfMissing kicks drivers whose script never reports.
+	KickIfMissing bool `json:"kick_if_missing"`
 }
 
 // Penalties configures how drive-throughs and stop-and-gos are served.
@@ -105,9 +125,14 @@ type Penalties struct {
 
 // TrackData holds per-track geometry.
 type TrackData struct {
+	// SpeedLimit turns the pit lane speed limit on or off for this track,
+	// e.g. false for historic events. Missing = on.
+	SpeedLimit *bool `json:"speed_limit,omitempty"`
+	// SpeedLimitKmh overrides pit_lane.speed_limit_kmh for this track.
+	SpeedLimitKmh float64 `json:"speed_limit_kmh,omitempty"`
 	// PitLane is a polygon (x, z world coordinates) around the whole pit lane,
 	// from the entry line to the exit line.
-	PitLane [][2]float64 `json:"pit_lane"`
+	PitLane [][2]float64 `json:"pit_lane,omitempty"`
 }
 
 // Default returns a configuration with sensible league defaults.
@@ -128,6 +153,8 @@ func Default() Config {
 		},
 		PitLane: PitLane{
 			Enabled:         true,
+			Source:          "game",
+			MinPassSeconds:  5,
 			Sessions:        []string{"race"},
 			SpeedLimitKmh:   80,
 			ToleranceKmh:    1,
@@ -136,6 +163,7 @@ func Default() Config {
 			StopSpeedKmh:    1,
 			TeleportMeters:  60,
 		},
+		Client: Client{MissingAfterSeconds: 60},
 		Penalties: Penalties{
 			ServeWithinLaps:            3,
 			UnservedAction:             "time",
@@ -218,6 +246,12 @@ func (c Config) Validate() error {
 			errs = append(errs, "pit_lane.speed_limit_kmh must be > 0")
 		}
 		checkSpec("pit_lane.speeding_penalty", c.PitLane.SpeedingPenalty)
+		if c.PitLane.Source != "game" && c.PitLane.Source != "zone" {
+			errs = append(errs, `pit_lane.source must be "game" or "zone"`)
+		}
+		if c.PitLane.Source == "game" && c.Client.Token == "" {
+			errs = append(errs, `client.token is required when pit_lane.source is "game"`)
+		}
 		for _, s := range c.PitLane.Sessions {
 			if SessionTypeFromName(s) < 0 {
 				errs = append(errs, fmt.Sprintf("pit_lane.sessions: unknown session %q", s))
@@ -278,6 +312,27 @@ func (c Config) ClassOf(model string) *Class {
 		}
 	}
 	return nil
+}
+
+// Track returns the settings for a track, trying "track/layout" then "track".
+func (c Config) Track(track, layout string) TrackData {
+	if t, ok := c.Tracks[TrackKey(track, layout)]; ok {
+		return t
+	}
+	return c.Tracks[track]
+}
+
+// PitSpeedLimit returns whether the pit speed limit applies at a track and
+// its value.
+func (c Config) PitSpeedLimit(track, layout string) (bool, float64) {
+	t := c.Track(track, layout)
+	if t.SpeedLimit != nil && !*t.SpeedLimit {
+		return false, 0
+	}
+	if t.SpeedLimitKmh > 0 {
+		return true, t.SpeedLimitKmh
+	}
+	return true, c.PitLane.SpeedLimitKmh
 }
 
 // TrackKey builds the key used in Tracks.

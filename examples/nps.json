@@ -24,6 +24,8 @@
   },
   "pit_lane": {
     "enabled": true,
+    "source": "game",
+    "min_pass_seconds": 5,
     "sessions": ["race"],
     "speed_limit_kmh": 80,
     "tolerance_kmh": 1,
@@ -31,6 +33,11 @@
     "speeding_penalty": { "type": "drive_through" },
     "stop_speed_kmh": 1,
     "teleport_meters": 60
+  },
+  "client": {
+    "token": "CHANGE-ME-to-a-random-word",
+    "missing_after_seconds": 60,
+    "kick_if_missing": false
   },
   "penalties": {
     "serve_within_laps": 3,
@@ -40,5 +47,8 @@
     "convert_stop_go_extra_seconds": 20,
     "resume_window_minutes": 30
   },
-  "tracks": {}
+  "tracks": {
+    "ks_monza66": { "speed_limit": false },
+    "ks_vallelunga": { "speed_limit_kmh": 60 }
+  }
 }

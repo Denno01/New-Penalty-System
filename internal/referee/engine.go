@@ -41,31 +41,6 @@ type Persister interface {
 	WriteReport(*store.State, any) (string, error)
 }
 
-// pitPass tracks one trip through the pit lane.
-type pitPass struct {
-	start      time.Time
-	valid      bool      // entered by driving in, not by teleporting
-	stopStart  time.Time // zero when moving
-	maxStop    time.Duration
-	eligible   []int // pending penalty IDs issued before entering
-	speedSince time.Time
-	maxSpeed   float64
-	speeding   bool // already penalised on this pass
-}
-
-// car is live, non-persisted information about one car slot.
-type car struct {
-	id        byte
-	guid      string
-	name      string
-	model     string
-	connected bool
-	hasLast   bool
-	lastPos   acudp.Vec3
-	inPit     bool
-	pass      *pitPass
-}
-
 // Engine is the referee.
 type Engine struct {
 	cfg   config.Config
@@ -78,6 +53,8 @@ type Engine struct {
 	pit         geo.Polygon
 	recording   map[byte][][2]float64 // admin car -> pit lane points being recorded
 	pitDebug    map[byte]bool         // admins who asked for PIT IN / PIT OUT messages
+	limitOn     bool                  // pit speed limit active at this track
+	limitKmh    float64
 	dirty       bool
 	saveTracks  func(map[string]config.TrackData) error
 }
@@ -131,13 +108,20 @@ func (e *Engine) Handle(ev any, now time.Time) []any {
 			e.onConnect(v.CarID, v.DriverGUID, v.DriverName, v.CarModel)
 		}
 	case acudp.ClientLoaded:
+		if c := e.cars[v.CarID]; c != nil {
+			c.loadedAt = now
+		}
 		out = e.welcome(v.CarID)
 	case acudp.CarUpdate:
 		out = e.onCarUpdate(v, now)
 	case acudp.LapCompleted:
 		out = e.onLap(v, now)
 	case acudp.Chat:
-		out = e.onChat(v, now)
+		if isClientMessage(v.Message) {
+			out = e.onClientMessage(v, now)
+		} else {
+			out = e.onChat(v, now)
+		}
 	case acudp.EndSession:
 		out = e.onEndSession(v, now)
 	case acudp.ServerError:
@@ -166,7 +150,7 @@ func (e *Engine) onSession(v acudp.SessionInfo, now time.Time) []any {
 		Key: key, ServerName: v.ServerName, Track: v.Track, TrackConfig: v.TrackConfig,
 		Name: v.Name, Type: v.Type, Laps: int(v.Laps), TimeMinutes: int(v.TimeMinutes), StartedAt: now,
 	}
-	e.loadPitLane(v.Track, v.TrackConfig)
+	e.loadTrack(v.Track, v.TrackConfig)
 
 	switch {
 	case v.New:
@@ -204,19 +188,6 @@ func (e *Engine) onSession(v acudp.SessionInfo, now time.Time) []any {
 func (e *Engine) resetLive() {
 	for _, c := range e.cars {
 		c.hasLast, c.inPit, c.pass = false, false, nil
-	}
-}
-
-func (e *Engine) loadPitLane(track, layout string) {
-	e.pit = nil
-	if t, ok := e.cfg.Tracks[config.TrackKey(track, layout)]; ok {
-		e.pit = geo.Polygon(t.PitLane)
-	} else if t, ok := e.cfg.Tracks[track]; ok {
-		e.pit = geo.Polygon(t.PitLane)
-	}
-	if len(e.pit) == 0 && e.cfg.PitLane.Enabled {
-		e.log.Warn("no pit lane recorded for this track: pit speeding and penalty serving are off. Record one with !nps pit start",
-			"track", config.TrackKey(track, layout))
 	}
 }
 
@@ -258,8 +229,12 @@ func (e *Engine) welcome(id byte) []any {
 	if tl := e.cfg.TrackLimits; tl.Enabled {
 		out = append(out, ChatTo{id, fmt.Sprintf("Track limits: %d strikes = %s.", tl.Strikes, describeSpec(tl.Penalty))})
 	}
-	if pl := e.cfg.PitLane; pl.Enabled && len(e.pit) > 0 {
-		out = append(out, ChatTo{id, fmt.Sprintf("Pit lane speed limit: %.0f km/h.", pl.SpeedLimitKmh)})
+	if e.cfg.PitLane.Enabled {
+		if e.limitOn {
+			out = append(out, ChatTo{id, fmt.Sprintf("Pit lane speed limit: %.0f km/h.", e.limitKmh)})
+		} else {
+			out = append(out, ChatTo{id, "No pit lane speed limit at this event."})
+		}
 	}
 	if e.st != nil {
 		if d := e.st.Drivers[c.guid]; d != nil && d.Strikes > 0 {
@@ -485,131 +460,6 @@ func (e *Engine) unserved(c *car, p *store.Penalty, now time.Time) []any {
 		out = append(out, Kick{c.id})
 	}
 	return out
-}
-
-// ---------- pit lane ----------
-
-func (e *Engine) onCarUpdate(v acudp.CarUpdate, now time.Time) []any {
-	c := e.cars[v.CarID]
-	if c == nil {
-		// We missed the connection event (e.g. NPS restarted): ask who it is.
-		e.cars[v.CarID] = &car{id: v.CarID}
-		return []any{RequestCarInfo{v.CarID}}
-	}
-	if c.guid == "" || e.st == nil {
-		return nil
-	}
-	defer func() { c.lastPos, c.hasLast = v.Pos, true }()
-	e.recordPoint(c, v.Pos)
-
-	if !e.cfg.PitLane.Enabled || len(e.pit) == 0 {
-		return nil
-	}
-	inside := e.pit.Contains(float64(v.Pos.X), float64(v.Pos.Z))
-	teleport := c.hasLast && geo.Dist2D(float64(c.lastPos.X), float64(c.lastPos.Z),
-		float64(v.Pos.X), float64(v.Pos.Z)) > e.cfg.PitLane.TeleportMeters
-	speed := v.SpeedKmh()
-	var out []any
-
-	switch {
-	case inside && !c.inPit:
-		c.inPit = true
-		pass := &pitPass{start: now, valid: c.hasLast && !teleport}
-		for _, p := range e.pendingFor(c.guid) {
-			pass.eligible = append(pass.eligible, p.ID)
-		}
-		c.pass = pass
-		if e.pitDebug[c.id] {
-			out = append(out, ChatTo{c.id, fmt.Sprintf("PIT IN (valid=%v)", pass.valid)})
-		}
-		if pass.valid && len(pass.eligible) > 0 {
-			p := e.penaltyByID(pass.eligible[0])
-			if p.Type == store.TypeStopGo {
-				out = append(out, ChatTo{c.id, fmt.Sprintf("Stop-and-go: stop in your box for %ds. No work allowed.", p.Seconds)})
-			} else {
-				out = append(out, ChatTo{c.id, "Drive-through: do NOT stop in the pit lane."})
-			}
-		}
-	case !inside && c.inPit:
-		c.inPit = false
-		if e.pitDebug[c.id] {
-			out = append(out, ChatTo{c.id, "PIT OUT"})
-		}
-		if c.pass != nil && !teleport {
-			out = append(out, e.finishPass(c, c.pass, now)...)
-		}
-		c.pass = nil
-		return out
-	case !inside:
-		return nil
-	}
-
-	pass := c.pass
-	if teleport {
-		pass.valid = false
-	}
-	// Stop tracking for stop-and-go / drive-through checks.
-	if speed < e.cfg.PitLane.StopSpeedKmh {
-		if pass.stopStart.IsZero() {
-			pass.stopStart = now
-		}
-		if d := now.Sub(pass.stopStart); d > pass.maxStop {
-			pass.maxStop = d
-		}
-	} else {
-		pass.stopStart = time.Time{}
-	}
-	// Speeding.
-	pl := e.cfg.PitLane
-	if speed > pl.SpeedLimitKmh+pl.ToleranceKmh && e.sessionIs(pl.Sessions) {
-		if pass.speedSince.IsZero() {
-			pass.speedSince = now
-		}
-		if speed > pass.maxSpeed {
-			pass.maxSpeed = speed
-		}
-		if !pass.speeding && now.Sub(pass.speedSince) >= time.Duration(pl.SpeedingGraceMS)*time.Millisecond {
-			pass.speeding = true
-			out = append(out, e.issue(c, pl.SpeedingPenalty,
-				fmt.Sprintf("Pit lane speeding (%.0f km/h, limit %.0f)", pass.maxSpeed, pl.SpeedLimitKmh), now)...)
-		}
-	} else {
-		pass.speedSince = time.Time{}
-	}
-	return out
-}
-
-// minimum stop that spoils a drive-through
-const driveThroughMaxStop = time.Second
-
-func (e *Engine) finishPass(c *car, pass *pitPass, now time.Time) []any {
-	if !pass.valid {
-		return nil
-	}
-	for _, id := range pass.eligible {
-		p := e.penaltyByID(id)
-		if p == nil || p.Status != store.StatusPending {
-			continue
-		}
-		// Only the oldest pending penalty can be served on one pass.
-		switch p.Type {
-		case store.TypeDriveThrough:
-			if pass.maxStop >= driveThroughMaxStop {
-				return []any{ChatTo{c.id, fmt.Sprintf("Drive-through NOT served: you stopped for %.1fs.", pass.maxStop.Seconds())}}
-			}
-		case store.TypeStopGo:
-			need := time.Duration(p.Seconds) * time.Second
-			if pass.maxStop < need {
-				return []any{ChatTo{c.id, fmt.Sprintf("Stop-and-go NOT served: stopped %.1fs of %ds.", pass.maxStop.Seconds(), p.Seconds)}}
-			}
-		}
-		p.Status = store.StatusServed
-		p.ResolvedAt = now
-		e.dirty = true
-		e.log.Info("penalty served", "id", p.ID, "driver", p.Driver)
-		return []any{Broadcast{fmt.Sprintf("RC | %s served the %s.", p.Driver, typeName(p))}}
-	}
-	return nil
 }
 
 // ---------- end of session ----------
