@@ -4,8 +4,8 @@ Automated race control for Assetto Corsa league servers: track limits, pit lane
 speeding, drive-throughs, stop-and-gos and steward tools, built to never take a
 race down with it.
 
-> **Status:** Phase 1 – server referee core. The CSP in-game UI (race control
-> banner, timing tower, driver panel) comes next.
+> **Status:** Phase 1 – server referee core and in-game UI (race control
+> banner, driver panel, timing tower, steward panel).
 
 ## How it works
 
@@ -61,10 +61,43 @@ acServer  ──UDP events──▶  NPS (separate process)  ──▶ chained p
 * Anything still pending when the race ends becomes a time penalty.
 
 **Race control**
-* Every decision is announced to everyone:
-  `RC | #3 Mario Rossi [GT3] | 5s time penalty | Track limits (3 strikes)`
-* Multiclass: classes are set in the config and shown in every message.
+* Every decision is announced to everyone in the race control banner.
+* Multiclass: classes and their colours are set in the config and shown in
+  the banner and the timing tower.
 * Drivers get a short rules summary when they join.
+
+## In-game UI
+
+Drawn by the NPS CSP script, in the league palette (carbon black and greys,
+red for penalties, green for served/OK). Drivers install nothing.
+
+* **Race control banner** (top centre): penalties, served penalties,
+  revoked decisions and announcements slide in for a few seconds.
+* **Personal messages** (below the banner): track limit strikes, the black &
+  white flag before the last strike, serving instructions.
+* **Driver panel** (bottom left, only when needed): strike pips, pending
+  drive-through / stop-and-go with laps left to serve, time penalties, DSQ,
+  and the pit limit with your speed while in the pit lane (red if over).
+* **Timing tower** (top left): position, class colour bar and position in
+  class, gap to the class leader (best laps outside races), `PIT`, and
+  penalty badges like `+5s DT`.
+* Drivers can switch each part on or off, change the size and the number of
+  tower rows in **NPS settings** in CSP's online extras menu.
+
+### Steward panel
+
+Stewards get an extra **NPS race control** window in the online extras menu.
+It only appears for Steam GUIDs listed under `admins`, and the server
+re-checks every button, so the panel itself grants nothing.
+
+* **Drivers:** strikes, pending penalties, time, pit status and whether the
+  driver's NPS script is running. Select a driver, type a reason and give a
+  warning, +5s, +10s, drive-through or stop & go, or adjust strikes.
+* **Decisions:** every decision this session with its status; revoke any of
+  them.
+* **Track:** pit speed limit on/off/value for this track; pit detection
+  test messages.
+* Every action asks for confirmation first.
 
 **Results**
 * At the end of each session NPS writes
@@ -79,6 +112,7 @@ Only drivers whose Steam GUID is listed under `admins` can use them.
 |---|---|
 | `!nps pen <car> <penalty> [reason]` | Give a penalty. `<car>` is the car slot number or part of the driver's name. `<penalty>` is `warn`, `5s` (any number of seconds), `dt` or `sg10` (stop-and-go of 10s). |
 | `!nps revoke <id>` | Cancel penalty `#id`. |
+| `!nps strikes <car> <n>` | Set a driver's track limit strikes (e.g. after a wrong strike). |
 | `!nps list` | Show the last six decisions. |
 | `!nps limit` | Show the pit speed limit for this track. |
 | `!nps limit off` / `on` / `60` | Turn the pit speed limit off or on for this track, or set it to 60 km/h. Saved for future events. |
@@ -122,6 +156,8 @@ MESSAGES_FILTER = '@nps *'              ; hide NPS script messages from drivers
 ```
 
 * `REQUIRED = 1` makes CSP refuse to join if the script can't load.
+* The script also hides the server's `#nps …` UI messages and its own
+  `@nps …` lines from the chat by itself; the filter above is a second layer.
 * NPS warns any driver whose script doesn't report within 60 s
   (`client.missing_after_seconds`), and can kick them (`client.kick_if_missing`).
 * Use a random token and keep it to the admins. It stops drivers typing fake
@@ -200,15 +236,21 @@ go build ./cmd/nps
 * `internal/runner` – sockets, crash safety, plugin chaining.
 * `internal/store` – state persistence and reports.
 * `internal/config` – config loading and validation.
-* `client/nps_online.lua` – CSP online script (pit status reports).
+* `client/nps_online.lua` – CSP online script: pit status reports and the
+  whole in-game UI. The server → script message format is documented in
+  `internal/referee/ui.go`.
+* `client/test` – runs the script in a Lua VM against a mocked CSP API:
+  ```
+  cd client/test
+  go get github.com/yuin/gopher-lua@v1.1.1
+  go run . prelude.lua ../nps_online.lua scenario.lua
+  ```
 
 ## Roadmap
 
 * **Phase 1 (this):** referee core, track limits, pit lane, penalty serving,
-  steward commands.
-* **Next:** CSP Lua app – race control banner, WEC/IMSA-style timing tower
-  with class colours, driver panel (strikes, penalty countdown), client-side
-  track limit detection.
+  steward commands, in-game UI and steward panel.
+* **Next:** client-side track limit detection (wheels off, with the corner).
 * **Phase 2:** flags (local yellows, FCY/Code 60, VSC), blue flags, jump starts.
 * **Phase 3:** incident log, steward web dashboard, Server Manager results
   integration.

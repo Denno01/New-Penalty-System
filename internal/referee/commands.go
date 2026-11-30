@@ -15,7 +15,7 @@ import (
 )
 
 // Chat commands for admins/stewards. Everything starts with "!nps".
-const helpText = "!nps pen <car> <warn|5s|dt|sg10> [reason] | !nps revoke <id> | !nps list | !nps limit on|off|<kmh> | !nps pit start|stop [left] [right]|cancel|test"
+const helpText = "!nps pen <car> <warn|5s|dt|sg10> [reason] | !nps revoke <id> | !nps list | !nps strikes <car> <n> | !nps limit on|off|<kmh> | !nps pit start|stop [left] [right]|cancel|test"
 
 func (e *Engine) isAdmin(guid string) bool {
 	for _, a := range e.cfg.Admins {
@@ -79,7 +79,9 @@ func (e *Engine) onChat(v acudp.Chat, now time.Time) []any {
 		p.ResolvedAt = now
 		p.Note = strings.TrimSpace(p.Note + " revoked by " + c.name)
 		e.dirty = true
-		return []any{Broadcast{fmt.Sprintf("RC | Penalty #%d for %s (%s) has been REVOKED.", p.ID, p.Driver, typeName(p))}}
+		e.touch(p.GUID)
+		e.touchPen(p.ID)
+		return []any{e.rc("revoked", p, "REVOKED: "+typeName(p), fmt.Sprintf("Penalty #%d", p.ID))}
 
 	case "list":
 		var out []any
@@ -100,6 +102,25 @@ func (e *Engine) onChat(v acudp.Chat, now time.Time) []any {
 
 	case "limit":
 		return e.limitCommand(c, args[1:])
+
+	case "strikes":
+		if len(args) < 3 {
+			return reply("Usage: !nps strikes <car> <n>")
+		}
+		target, err := e.findCar(args[1])
+		if err != nil {
+			return reply("NPS: %v", err)
+		}
+		n, err := strconv.Atoi(args[2])
+		if err != nil || n < 0 || n >= e.cfg.TrackLimits.Strikes {
+			return reply("NPS: strikes must be 0 to %d", e.cfg.TrackLimits.Strikes-1)
+		}
+		e.driver(target.guid).Strikes = n
+		e.dirty = true
+		e.touch(target.guid)
+		e.log.Info("strikes set by steward", "driver", target.name, "strikes", n, "by", c.name)
+		return append(reply("NPS: %s now has %d/%d strikes.", target.name, n, e.cfg.TrackLimits.Strikes),
+			msgTo(target.id, "info", fmt.Sprintf("Race control set your track limit strikes to %d/%d.", n, e.cfg.TrackLimits.Strikes)))
 	}
 	return reply(helpText)
 }
@@ -308,7 +329,9 @@ func (e *Engine) limitCommand(c *car, args []string) []any {
 	}
 	e.log.Info("pit speed limit changed", "track", key, "on", e.limitOn, "kmh", e.limitKmh, "by", c.name)
 	if e.limitOn {
-		return []any{Broadcast{fmt.Sprintf("RC | Pit lane speed limit: %.0f km/h.", e.limitKmh)}}
+		e.ui.all = true
+		return []any{rcInfo(fmt.Sprintf("Pit lane speed limit: %.0f km/h", e.limitKmh))}
 	}
-	return []any{Broadcast{"RC | No pit lane speed limit at this track."}}
+	e.ui.all = true
+	return []any{rcInfo("No pit lane speed limit at this track")}
 }

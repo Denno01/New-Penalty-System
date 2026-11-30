@@ -90,7 +90,9 @@ func TestEndToEnd(t *testing.T) {
 		select {
 		case b := <-got:
 			if b[0] == acudp.CmdBroadcastChat {
-				broadcast = decodeWide(b[1:])
+				if m := decodeWide(b[1:]); strings.HasPrefix(m, "#nps rc|") {
+					broadcast = m
+				}
 			}
 		case <-timeout:
 			t.Fatal("no penalty broadcast received")

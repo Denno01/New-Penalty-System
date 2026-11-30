@@ -53,6 +53,7 @@ type Engine struct {
 	pit         geo.Polygon
 	recording   map[byte][][2]float64 // admin car -> pit lane points being recorded
 	pitDebug    map[byte]bool         // admins who asked for PIT IN / PIT OUT messages
+	ui          uiState               // what the in-game UI still needs to be told
 	limitOn     bool                  // pit speed limit active at this track
 	limitKmh    float64
 	dirty       bool
@@ -127,6 +128,7 @@ func (e *Engine) Handle(ev any, now time.Time) []any {
 	case acudp.ServerError:
 		e.log.Warn("acServer error", "message", v.Message)
 	}
+	out = append(out, e.flushUI()...)
 	if e.dirty && e.st != nil {
 		e.st.UpdatedAt = now
 		if err := e.store.Save(e.st); err != nil {
@@ -157,6 +159,7 @@ func (e *Engine) onSession(v acudp.SessionInfo, now time.Time) []any {
 		// A brand-new session always starts clean.
 		e.st = store.NewState(meta)
 		e.resetLive()
+		e.ui.all, e.ui.reset = true, true
 		e.log.Info("new session", "track", v.Track, "session", v.Name, "laps", v.Laps)
 	case !e.haveSession:
 		// Answer to our startup query: try to resume where we left off.
@@ -299,6 +302,7 @@ func (e *Engine) AddStrikes(carID byte, n int, now time.Time) []any {
 		return nil
 	}
 	out := e.addStrikes(c, n, now)
+	out = append(out, e.flushUI()...)
 	if e.dirty {
 		e.st.UpdatedAt = now
 		if err := e.store.Save(e.st); err != nil {
@@ -313,6 +317,7 @@ func (e *Engine) addStrikes(c *car, n int, now time.Time) []any {
 	tl := e.cfg.TrackLimits
 	d := e.driver(c.guid)
 	var out []any
+	e.touch(c.guid)
 	for i := 0; i < n; i++ {
 		d.Strikes++
 		e.dirty = true
@@ -325,7 +330,11 @@ func (e *Engine) addStrikes(c *car, n int, now time.Time) []any {
 			if left == 1 {
 				msg = fmt.Sprintf("BLACK & WHITE FLAG - track limits %d/%d. Next one = %s.", d.Strikes, tl.Strikes, describeSpec(tl.Penalty))
 			}
-			out = append(out, ChatTo{c.id, msg})
+			kind := "warn"
+			if left == 1 {
+				kind = "bw"
+			}
+			out = append(out, msgTo(c.id, kind, msg))
 		}
 	}
 	return out
@@ -372,10 +381,12 @@ func (e *Engine) issue(c *car, spec config.PenaltySpec, reason string, now time.
 	e.st.Penalties = append(e.st.Penalties, p)
 	e.log.Info("penalty", "id", p.ID, "driver", p.Driver, "type", p.Type, "seconds", p.Seconds, "reason", reason, "status", p.Status)
 
-	out := []any{Broadcast{rcLine(p)}}
+	e.touch(p.GUID)
+	e.touchPen(p.ID)
+	out := []any{e.rc("pen", p, decisionText(p), reason)}
 	if p.Status == store.StatusPending {
-		out = append(out, ChatTo{c.id, fmt.Sprintf("Serve your %s by the end of lap %d or it becomes %s.",
-			typeName(p), p.ServeByLap, e.unservedText())})
+		out = append(out, msgTo(c.id, "warn", fmt.Sprintf("Serve your %s by the end of lap %d or it becomes %s.",
+			typeName(p), p.ServeByLap, e.unservedText())))
 	}
 	return out
 }
@@ -455,7 +466,10 @@ func (e *Engine) unserved(c *car, p *store.Penalty, now time.Time) []any {
 	e.st.NextID++
 	e.st.Penalties = append(e.st.Penalties, np)
 	e.log.Info("unserved penalty", "id", p.ID, "driver", p.Driver, "follow_up", np.ID)
-	out := []any{Broadcast{rcLine(np)}}
+	e.touch(p.GUID)
+	e.touchPen(p.ID)
+	e.touchPen(np.ID)
+	out := []any{e.rc("unserved", np, decisionText(np), np.Reason)}
 	if e.cfg.Penalties.UnservedAction == "kick" && c != nil {
 		out = append(out, Kick{c.id})
 	}
@@ -484,6 +498,8 @@ func (e *Engine) onEndSession(v acudp.EndSession, now time.Time) []any {
 		for _, p := range e.st.Penalties {
 			if p.Status == store.StatusPending {
 				e.convertToTime(p, now, "race ended before it was served")
+				e.touch(p.GUID)
+				e.touchPen(p.ID)
 				e.dirty = true
 			}
 		}
@@ -496,7 +512,7 @@ func (e *Engine) onEndSession(v acudp.EndSession, now time.Time) []any {
 		e.log.Info("session report written", "path", path)
 	}
 	if n := len(r.Penalties); n > 0 {
-		out = append(out, Broadcast{fmt.Sprintf("RC | Session over. %d decisions recorded.", n)})
+		out = append(out, rcInfo(fmt.Sprintf("Session over. %d decisions recorded.", n)))
 	}
 	return out
 }
@@ -538,15 +554,12 @@ func describeSpec(s config.PenaltySpec) string {
 	return typeName(&store.Penalty{Type: s.Type, Seconds: s.Seconds})
 }
 
-// rcLine is the race control announcement for a penalty.
-func rcLine(p *store.Penalty) string {
-	who := p.Driver
-	if p.Class != "" {
-		who = fmt.Sprintf("%s [%s]", p.Driver, p.Class)
-	}
+// decisionText describes a penalty for race control, e.g. "20s time penalty
+// (drive-through converted)".
+func decisionText(p *store.Penalty) string {
 	what := typeName(p)
 	if p.ConvertedFrom != "" {
 		what += " (" + p.ConvertedFrom + " converted)"
 	}
-	return fmt.Sprintf("RC | #%d %s | %s | %s", p.ID, who, what, p.Reason)
+	return what
 }
